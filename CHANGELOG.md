@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - `request.arena_retain_limit` and `ws.arena_retain_limit`, the most memory a request's arena and a WebSocket's message arena keep for the next request or message. Both default to 1 MiB; what a larger request or message grew them past is given back.
 - `req.started_at`, when the request arrived by the wall clock. The response's `Date` header is made from it, so the clock is read once per request.
+- `Listener.server` takes a socket that is already bound and listening, so Dusty adopts it instead of binding its own. A caller can bind with `SO_REUSEADDR` alone, which `reuse_address` cannot do, since it also sets `SO_REUSEPORT`.
 
 ### Changed
 

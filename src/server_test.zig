@@ -2956,6 +2956,71 @@ test "Server: a listener with tls set is refused when TLS is compiled out" {
     try std.testing.expectError(error.TlsNotConfigured, server.run());
 }
 
+test "Server: adopts a listening socket passed in as Listener.server" {
+    const io = std.testing.io;
+
+    // Bound without SO_REUSEADDR, so the only bind is the one made here.
+    const listening = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    const port = listening.socket.address.getPort();
+    const listeners = [_]dusty.Listener{.{ .address = loopback_addr, .server = listening }};
+
+    var server = dusty.Server(void).init(std.testing.allocator, io, .{ .listeners = &listeners }, {});
+    defer server.deinit();
+
+    server.router.get("/", struct {
+        fn handle(res: *dusty.Response) !void {
+            res.body = "adopted";
+        }
+    }.handle);
+
+    var server_future = try io.concurrent(struct {
+        fn run(s: *dusty.Server(void)) !void {
+            try s.run();
+        }
+    }.run, .{&server});
+
+    try server.listening.wait(io);
+    try std.testing.expectEqual(port, server.listeners[0].address.ip.getPort());
+
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+
+    var write_buf: [1024]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+
+    var read_buf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    const response = try reader.interface.allocRemaining(std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(response);
+    try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, response, "adopted"));
+
+    try std.testing.expectError(error.Canceled, server_future.cancel(io));
+
+    // `run` closed the socket it adopted, so nothing listens on the port now.
+    const closed: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    try std.testing.expectError(error.ConnectionRefused, closed.connect(io, .{ .mode = .stream }));
+}
+
+test "Server: a listening socket cannot be adopted for a unix address" {
+    const io = std.testing.io;
+
+    const listening = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    const listeners = [_]dusty.Listener{.{
+        .address = .{ .unix = try std.Io.net.UnixAddress.init("dusty-prebound-unused.sock") },
+        .server = listening,
+    }};
+
+    var server = dusty.Server(void).init(std.testing.allocator, io, .{ .listeners = &listeners }, {});
+    defer server.deinit();
+
+    // Dusty owns the socket once `run` starts, so it is closed here too and
+    // the test must not close it.
+    try std.testing.expectError(error.UnixAddressWithServer, server.run());
+}
+
 test "Server: graceful shutdown waits for a request in flight on a later listener" {
     const io = std.testing.io;
 

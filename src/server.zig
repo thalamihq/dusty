@@ -595,6 +595,16 @@ pub fn Server(comptime App: type) type {
 
         fn serve(self: *Self) !void {
             const cfg_listeners = self.configuredListeners();
+            // Dusty owns a socket passed in through `Listener.server` from the
+            // start of `run`. Each one is closed either by its ActiveListener
+            // or, if no listener adopted it, here, on every exit.
+            var opened: usize = 0;
+            defer for (cfg_listeners[opened..]) |cfg| {
+                if (cfg.server) |server| {
+                    var unadopted = server;
+                    unadopted.deinit(self.io);
+                }
+            };
             if (self.config.max_connections) |max| {
                 if (max == 0) {
                     log.err("config.max_connections is 0, so no connection could ever be served", .{});
@@ -627,7 +637,6 @@ pub fn Server(comptime App: type) type {
             const acceptors = try self.allocator.alloc(Acceptor, acceptor_count);
             defer self.allocator.free(acceptors);
 
-            var opened: usize = 0;
             defer for (listeners[0..opened]) |*l| l.close(self.io, self.allocator);
 
             for (cfg_listeners, listeners) |*cfg, *l| {
@@ -686,13 +695,20 @@ pub fn Server(comptime App: type) type {
             return if (self.config.listeners.len == 0) &default_listeners else self.config.listeners;
         }
 
-        /// Loads the listener's TLS material and binds its socket.
+        /// Loads the listener's TLS material, then adopts its passed-in socket
+        /// or binds its address.
         fn open(self: *Self, cfg: *const Listener, kernel_backlog: u31) !ActiveListener {
+            if (cfg.server != null and cfg.address == .unix) {
+                log.err("Listener.server holds an IP socket, so its address must be .ip", .{});
+                return error.UnixAddressWithServer;
+            }
             var l: ActiveListener = .{ .config = cfg, .address = cfg.address, .server = undefined };
             if (cfg.tls) |*tls_cfg| l.tls = try ListenerTls.load(tls_cfg, self.allocator, self.io);
             errdefer if (l.tls) |*t| t.deinit(self.allocator);
 
-            l.server = switch (cfg.address) {
+            // Nothing below can fail after this point, so `serve` counts the
+            // listener as opened the moment this returns.
+            l.server = if (cfg.server) |server| server else switch (cfg.address) {
                 .ip => |ip| try ip.listen(self.io, .{
                     .kernel_backlog = kernel_backlog,
                     .reuse_address = cfg.reuse_address,
