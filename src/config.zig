@@ -117,7 +117,21 @@ pub const Listener = struct {
     /// to that silently.
     kernel_backlog: ?u31 = null,
     /// Sets SO_REUSEADDR (and SO_REUSEPORT on POSIX) on an IP listener.
+    /// Callers that want SO_REUSEADDR without SO_REUSEPORT, so a second
+    /// process cannot bind a live port, bind the socket themselves and pass
+    /// it in with `server`.
     reuse_address: bool = true,
+    /// A socket that is already bound and listening. When set, `Server.run`
+    /// adopts it instead of binding `address`, so `kernel_backlog` and
+    /// `reuse_address` are not used, and the listener's reported address is
+    /// the socket's. Only IP listeners can adopt a socket, so `address` must
+    /// be `.ip`.
+    ///
+    /// Until `run` is called, the caller still owns the socket. Once `run`
+    /// starts, Dusty owns it and closes it when `run` returns, whether or not
+    /// the listener opened. The caller must not close it or use its copy after
+    /// that, so a server built from this config cannot run again.
+    server: ?std.Io.net.Server = null,
     /// How many accept loops share the socket. With io_uring, an accept
     /// completes at most once per trip through the event loop, so a single
     /// loop takes one connection per trip however many are queued, which

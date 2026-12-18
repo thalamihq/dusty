@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `Listener.server` takes a socket that is already bound and listening, so Dusty adopts it instead of binding its own. A caller can bind with `SO_REUSEADDR` alone, which `reuse_address` cannot do, since it also sets `SO_REUSEPORT`.
+
 ### Changed
 
 - `res.stream` no longer flushes the headers right away. The response is sent when the buffer fills, on `flush`, or at `end`.
