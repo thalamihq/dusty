@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - `Listener.server` takes a socket that is already bound and listening, so Dusty adopts it instead of binding its own. A caller can bind with `SO_REUSEADDR` alone, which `reuse_address` cannot do, since it also sets `SO_REUSEPORT`.
+- `FetchOptions.body_stream` sends a request body of known length, read from a `std.Io.Reader` while it goes out, so the whole body is never in memory. A streamed body is never sent again: it is not retried on a lost connection, and a redirect that keeps it fails with `error.BodyNotReplayable`.
 
 ### Changed
 

@@ -39,6 +39,22 @@ so check the status yourself.
 To send JSON, encode it with [json.zig](../server/serialization.md) or `std.json` into a buffer
 first, and pass that as the body.
 
+## Streaming a Request Body
+
+To send bytes you read from a file or another reader, pass `body_stream` instead of `body`. It holds
+a `*std.Io.Reader` and `len`, the number of bytes to send from it. Those bytes are read while they
+are sent, so the body is never held in memory whole. The request says `Content-Length: len`, so
+`len` must be known up front. The reader may hold more than `len` bytes; the rest stays unread.
+
+A reader that ends before `len` bytes fails with `error.BodyTooShort`. A reader that fails fails the
+request with `error.BodyReadFailed`. Either way the connection is closed. Setting `body` and
+`body_stream` together is `error.ConflictingBodies`.
+
+A streamed body can be read only once, so its request is never sent again: not on a lost pooled
+connection, and not to a redirect that keeps the body. A 307 or 308 redirect, or a QUERY redirected
+with 301 or 302, fails with `error.BodyNotReplayable`. A 301, 302 or 303 that changes the request to
+GET drops the body.
+
 ## Query Strings
 
 The URL is sent as it is, so escape the values you put in a query string:

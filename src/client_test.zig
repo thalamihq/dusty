@@ -1966,3 +1966,403 @@ fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
         break :blk &final;
     };
 }
+
+// Request bodies from a reader: `FetchOptions.body_stream`.
+
+const ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+/// The byte at offset `i` of a body that a `PatternReader` produces.
+fn patternByte(i: u64) u8 {
+    return @truncate(i % 251);
+}
+
+/// A reader of `total` bytes of `patternByte`, through a 64-byte buffer, as a
+/// file would be read. `fail_at` makes it fail once that many bytes are out.
+const PatternReader = struct {
+    reader: std.Io.Reader = undefined,
+    buf: [64]u8 = undefined,
+    total: u64,
+    offset: u64 = 0,
+    fail_at: ?u64 = null,
+
+    /// In place: `reader` points at `buf`.
+    fn init(self: *PatternReader) void {
+        self.reader = .{ .vtable = &vtable, .buffer = &self.buf, .seek = 0, .end = 0 };
+    }
+
+    const vtable: std.Io.Reader.VTable = .{ .stream = stream };
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *PatternReader = @alignCast(@fieldParentPtr("reader", r));
+        if (self.fail_at) |at| {
+            if (self.offset >= at) return error.ReadFailed;
+        }
+        if (self.offset >= self.total) return error.EndOfStream;
+        const cap: usize = @intCast(@min(self.total - self.offset, self.buf.len));
+        const chunk = limit.slice(self.buf[0..cap]);
+        for (chunk, 0..) |*b, i| b.* = patternByte(self.offset + i);
+        try w.writeAll(chunk);
+        self.offset += chunk.len;
+        return chunk.len;
+    }
+};
+
+/// What the peer expects of one request, and how it answers.
+const Step = struct {
+    /// The Content-Length the request must carry, or null for none.
+    body_len: ?u64,
+    response: []const u8,
+};
+
+fn contentLength(head: []const u8) !?u64 {
+    const key = "Content-Length: ";
+    const at = std.mem.indexOf(u8, head, key) orelse return null;
+    const rest = head[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '\r') orelse return error.TestUnexpectedResult;
+    return try std.fmt.parseInt(u64, rest[0..end], 10);
+}
+
+/// Answers `steps` in order on one connection. Each request must carry the
+/// step's Content-Length, and its body must be `patternByte` throughout.
+fn scriptedPeer(listener: *std.Io.net.Server, io: std.Io, steps: []const Step) !void {
+    const s = try listener.accept(io);
+    defer s.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var rd = s.reader(io, &rbuf);
+    var wbuf: [256]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    for (steps) |step| {
+        while (std.mem.indexOf(u8, rd.interface.buffered(), "\r\n\r\n") == null) try rd.interface.fillMore();
+        const head_len = std.mem.indexOf(u8, rd.interface.buffered(), "\r\n\r\n").? + 4;
+        const got = try contentLength(rd.interface.buffered()[0..head_len]);
+        rd.interface.toss(head_len);
+        if (got != step.body_len) return error.TestUnexpectedResult;
+        var offset: u64 = 0;
+        while (offset < (step.body_len orelse 0)) {
+            const n: usize = @intCast(@min(step.body_len.? - offset, rd.interface.buffer.len));
+            for (try rd.interface.take(n), 0..) |b, i| {
+                if (b != patternByte(offset + i)) return error.TestUnexpectedResult;
+            }
+            offset += n;
+        }
+        try w.interface.writeAll(step.response);
+        try w.interface.flush();
+    }
+}
+
+/// Accepts one connection and reads it until the client hangs up.
+fn drainPeer(listener: *std.Io.net.Server, io: std.Io) void {
+    const s = listener.accept(io) catch return;
+    defer s.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var rd = s.reader(io, &rbuf);
+    while (true) _ = rd.interface.discard(.limited(rbuf.len)) catch return;
+}
+
+/// Accepts one connection, reads once, and hangs up: enough for a request cut short.
+fn oneReadPeer(listener: *std.Io.net.Server, io: std.Io) void {
+    const s = listener.accept(io) catch return;
+    defer s.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var rd = s.reader(io, &rbuf);
+    rd.interface.fillMore() catch {};
+}
+
+fn listenLocal(io: std.Io) !std.Io.net.Server {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    return addr.listen(io, .{ .reuse_address = true });
+}
+
+fn localUrl(buf: []u8, listener: *std.Io.net.Server) ![]const u8 {
+    return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+}
+
+test "Client: a body stream of 3 MiB is sent whole, and its connection is pooled after" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    const len: u64 = 3 << 20;
+    const steps = [_]Step{
+        .{ .body_len = len, .response = ok_response },
+        .{ .body_len = null, .response = ok_response },
+    };
+    var peer = try io.concurrent(scriptedPeer, .{ &listener, io, &steps });
+    defer peer.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = len };
+    pattern.init();
+    {
+        var resp = try client.fetch(url, .{
+            .method = .post,
+            .body_stream = .{ .reader = &pattern.reader, .len = len },
+        });
+        defer resp.deinit();
+        try std.testing.expectEqual(.ok, resp.status());
+        try std.testing.expectEqualStrings("ok", (try resp.body()).?);
+    }
+    try std.testing.expectEqual(len, pattern.offset);
+    try std.testing.expectEqual(1, client.pool.idle_len);
+    {
+        var resp = try client.fetch(url, .{});
+        defer resp.deinit();
+        try std.testing.expectEqualStrings("ok", (try resp.body()).?);
+    }
+    try peer.await(io);
+}
+
+test "Client: a body stream of length 0 says Content-Length: 0 and reads nothing" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    const steps = [_]Step{.{ .body_len = 0, .response = ok_response }};
+    var peer = try io.concurrent(scriptedPeer, .{ &listener, io, &steps });
+    defer peer.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = 100 };
+    pattern.init();
+    var resp = try client.fetch(url, .{
+        .method = .post,
+        .body_stream = .{ .reader = &pattern.reader, .len = 0 },
+    });
+    defer resp.deinit();
+    try std.testing.expectEqual(.ok, resp.status());
+    try std.testing.expectEqual(0, pattern.offset);
+    try peer.await(io);
+}
+
+test "Client: a body stream sends len bytes and leaves the rest of the reader unread" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    const steps = [_]Step{.{ .body_len = 1000, .response = ok_response }};
+    var peer = try io.concurrent(scriptedPeer, .{ &listener, io, &steps });
+    defer peer.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = 3000 };
+    pattern.init();
+    {
+        var resp = try client.fetch(url, .{
+            .method = .post,
+            .body_stream = .{ .reader = &pattern.reader, .len = 1000 },
+        });
+        defer resp.deinit();
+        try std.testing.expectEqual(.ok, resp.status());
+    }
+    try std.testing.expectEqual(1000, pattern.offset);
+    try peer.await(io);
+}
+
+test "Client: a body reader that ends early is BodyTooShort, and its connection is not pooled" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    var peer = try io.concurrent(oneReadPeer, .{ &listener, io });
+    defer peer.cancel(io);
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = 10 };
+    pattern.init();
+    try std.testing.expectError(error.BodyTooShort, client.fetch(url, .{
+        .method = .post,
+        .body_stream = .{ .reader = &pattern.reader, .len = 1000 },
+    }));
+    try std.testing.expectEqual(0, client.pool.idle_len);
+}
+
+test "Client: a body reader that fails is BodyReadFailed, and its connection is not pooled" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    var peer = try io.concurrent(drainPeer, .{ &listener, io });
+    defer peer.cancel(io);
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    const len: u64 = 1 << 20;
+    var pattern: PatternReader = .{ .total = len, .fail_at = 100_000 };
+    pattern.init();
+    try std.testing.expectError(error.BodyReadFailed, client.fetch(url, .{
+        .method = .post,
+        .body_stream = .{ .reader = &pattern.reader, .len = len },
+    }));
+    try std.testing.expectEqual(0, client.pool.idle_len);
+}
+
+test "Client: a request body stream the server answers early is answered, not failed" {
+    // Windows drops what was received once the connection is reset.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    const response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 8\r\nConnection: close\r\n\r\ntoo much";
+    var peer = try io.concurrent(rejectingPeer, .{ &listener, io, response });
+    defer peer.cancel(io);
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    const len: u64 = 16 << 20;
+    var pattern: PatternReader = .{ .total = len };
+    pattern.init();
+    var resp = try client.fetch(url, .{
+        .method = .post,
+        .body_stream = .{ .reader = &pattern.reader, .len = len },
+    });
+    defer resp.deinit();
+    try std.testing.expectEqual(.payload_too_large, resp.status());
+    try std.testing.expectEqualStrings("too much", (try resp.body()).?);
+    try std.testing.expectEqual(0, client.pool.idle_len);
+}
+
+test "Client: a body stream is never sent again, not even on a lost pooled connection" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var headers = try dusty.Headers.init(std.testing.allocator, 4);
+    defer headers.deinit(std.testing.allocator);
+    try headers.put("Idempotency-Key", "key-1");
+
+    // GET, which is replayable, and POST with an Idempotency-Key, which is too.
+    for ([_]struct { method: dusty.Method, keyed: bool }{
+        .{ .method = .get, .keyed = false },
+        .{ .method = .post, .keyed = true },
+    }) |case| {
+        // The peer closes "first"'s connection, and would answer "fresh" if
+        // the client dialed again.
+        var peer_future = try io.concurrent(closeIdlePeer, .{ &listener, io });
+        defer peer_future.cancel(io);
+        {
+            var resp = try client.fetch(url, .{});
+            defer resp.deinit();
+            try std.testing.expectEqualStrings("first", (try resp.body()).?);
+        }
+        try std.testing.expectEqual(1, client.pool.idle_len);
+
+        var pattern: PatternReader = .{ .total = 5 };
+        pattern.init();
+        const opts: dusty.FetchOptions = .{
+            .method = case.method,
+            .headers = if (case.keyed) &headers else null,
+            .body_stream = .{ .reader = &pattern.reader, .len = 5 },
+        };
+        if (client.fetch(url, opts)) |r| {
+            var unexpected = r;
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            if (err == error.Canceled or err == error.Timeout) return err;
+            // The first attempt read the whole body, so a retry would find
+            // the reader at its end and fail with BodyTooShort.
+            try std.testing.expect(err != error.BodyTooShort);
+        }
+    }
+}
+
+test "Client: a 303 drops a body stream, and the GET it becomes has no body" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    const steps = [_]Step{
+        .{
+            .body_len = 1000,
+            .response = "HTTP/1.1 303 See Other\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n",
+        },
+        .{ .body_len = null, .response = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone" },
+    };
+    var peer = try io.concurrent(scriptedPeer, .{ &listener, io, &steps });
+    defer peer.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = 1000 };
+    pattern.init();
+    var resp = try client.fetch(url, .{
+        .method = .post,
+        .body_stream = .{ .reader = &pattern.reader, .len = 1000 },
+    });
+    defer resp.deinit();
+    try std.testing.expectEqual(.ok, resp.status());
+    try std.testing.expectEqualStrings("done", (try resp.body()).?);
+    try peer.await(io);
+}
+
+test "Client: a 307 that keeps a body stream is BodyNotReplayable" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    defer listener.deinit(io);
+    const steps = [_]Step{.{
+        .body_len = 1000,
+        .response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n",
+    }};
+    var peer = try io.concurrent(scriptedPeer, .{ &listener, io, &steps });
+    defer peer.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = 1000 };
+    pattern.init();
+    try std.testing.expectError(error.BodyNotReplayable, client.fetch(url, .{
+        .method = .post,
+        .body_stream = .{ .reader = &pattern.reader, .len = 1000 },
+    }));
+    // The 307's own body was empty, so its connection is released as usual.
+    try std.testing.expectEqual(1, client.pool.idle_len);
+    try std.testing.expectEqual(1000, pattern.offset);
+    try peer.await(io);
+}
+
+test "Client: a body and a body stream together are ConflictingBodies, and nothing is dialed" {
+    const io = std.testing.io;
+    var listener = try listenLocal(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try localUrl(&url_buf, &listener);
+    // Nothing listens on the port any more, so a dial would be refused instead.
+    listener.deinit(io);
+
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var pattern: PatternReader = .{ .total = 4 };
+    pattern.init();
+    try std.testing.expectError(error.ConflictingBodies, client.fetch(url, .{
+        .method = .post,
+        .body = "four",
+        .body_stream = .{ .reader = &pattern.reader, .len = 4 },
+    }));
+    try std.testing.expectEqual(0, pattern.offset);
+}
