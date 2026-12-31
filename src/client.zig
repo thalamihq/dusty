@@ -144,11 +144,22 @@ pub const TlsConfig = struct {
     pub const Path = config_mod.TlsPath;
 };
 
+/// A request body that is read while it is sent. It can be read once, so a request
+/// with one is never sent again: not on a lost connection, and not to a redirect
+/// that keeps the body.
+pub const BodyStream = struct {
+    reader: *std.Io.Reader,
+    len: u64,
+};
+
 /// Options for a single fetch request.
 pub const FetchOptions = struct {
     method: Method = .get,
     headers: ?*const Headers = null,
     body: ?[]const u8 = null,
+    /// Sent as the request body, `len` bytes read from `reader` while it goes out.
+    /// Setting this with `body` is `error.ConflictingBodies`.
+    body_stream: ?BodyStream = null,
     /// Override default redirect limit for this request.
     max_redirects: ?u8 = null,
     /// Replaces `ClientConfig.timeout` for this request. Null inherits it;
@@ -1012,6 +1023,7 @@ pub const Client = struct {
         url: []const u8,
         options: FetchOptions,
     ) !ClientResponse {
+        if (options.body != null and options.body_stream != null) return error.ConflictingBodies;
         const uri = try parseUrl(url);
         const info = try uriPortAndProtocol(uri);
         const max_redirects = options.max_redirects orelse self.config.max_redirects;
@@ -1254,10 +1266,18 @@ pub const Client = struct {
                     if (!keeps_method) {
                         redirect_options.method = .get;
                         redirect_options.body = null;
+                        redirect_options.body_stream = null;
                     } else if (status_code == 303) {
                         redirect_options.body = null;
+                        redirect_options.body_stream = null;
                     }
                 }
+
+                // A kept body stream was read by the request already, so the
+                // next hop cannot send it. The redirect answer was released
+                // above as usual, so its connection is pooled or closed by
+                // the same rules as any other.
+                if (redirect_options.body_stream != null) return error.BodyNotReplayable;
 
                 // Strip sensitive headers when:
                 //   - already stripping from a previous hop, OR
@@ -1271,7 +1291,7 @@ pub const Client = struct {
                     (state.protocol == .https and redirect_info.protocol == .http);
 
                 // Strip body-related headers when there is no body to send.
-                const redirect_strip_body = redirect_options.body == null;
+                const redirect_strip_body = redirect_options.body == null and redirect_options.body_stream == null;
 
                 // Compute Referer for the next hop (RFC 7231 §5.5.2).
                 // Don't send Referer when downgrading https→http (would leak in plaintext).
@@ -1355,6 +1375,7 @@ pub const Client = struct {
             .protocol = state.protocol,
             .headers = state.options.headers,
             .body = state.options.body,
+            .body_stream = state.options.body_stream,
             .decompress = state.options.decompress,
             .strip_sensitive_headers = state.strip_sensitive_headers,
             .strip_body_headers = state.strip_body_headers,
@@ -1364,6 +1385,13 @@ pub const Client = struct {
             conn.closing = true;
             switch (err) {
                 error.WriteFailed => write_err = conn.getWriteError() orelse error.Unexpected,
+                // The body's reader failed, not the connection. Nothing is
+                // read back: the answer would be to a request cut short.
+                error.BodyReadFailed => {
+                    // A cancel that the reader consumed shows up as its failure.
+                    self.io.checkCancel() catch return error.Canceled;
+                    return error.BodyReadFailed;
+                },
                 else => |e| return e,
             }
         };
@@ -1402,8 +1430,10 @@ pub const Client = struct {
 };
 
 /// Whether a request may be sent again after a connection failure, by the
-/// same rules as Go's net/http. A body is a slice, so it can always be resent.
+/// same rules as Go's net/http. A body is a slice, so it can always be resent;
+/// a body stream is read once, so it never is.
 fn isReplayable(options: FetchOptions) bool {
+    if (options.body_stream != null) return false;
     switch (options.method) {
         .get, .head, .options, .trace, .query => return true,
         else => {},
@@ -1432,6 +1462,7 @@ const WriteRequestOptions = struct {
     protocol: Protocol,
     headers: ?*const Headers = null,
     body: ?[]const u8 = null,
+    body_stream: ?BodyStream = null,
     decompress: bool = true,
     strip_sensitive_headers: bool = false,
     strip_body_headers: bool = false,
@@ -1518,6 +1549,8 @@ fn writeRequest(writer: *std.Io.Writer, opts: WriteRequestOptions) !void {
     // even when there is none: some servers answer 411 otherwise.
     if (opts.body) |b| {
         try writer.print("Content-Length: {d}\r\n", .{b.len});
+    } else if (opts.body_stream) |bs| {
+        try writer.print("Content-Length: {d}\r\n", .{bs.len});
     } else if (opts.method == .post or opts.method == .put or opts.method == .patch) {
         try writer.writeAll("Content-Length: 0\r\n");
     }
@@ -1585,6 +1618,23 @@ fn writeRequest(writer: *std.Io.Writer, opts: WriteRequestOptions) !void {
     // Body
     if (opts.body) |b| {
         try writer.writeAll(b);
+    }
+    if (opts.body_stream) |bs| try writeBodyStream(writer, bs);
+}
+
+/// Sends exactly `body.len` bytes from `body.reader`, through the writer's
+/// buffer and the reader's own. A reader that ends early or fails is its own
+/// error; a failed write stays `error.WriteFailed` for the caller to resolve.
+fn writeBodyStream(writer: *std.Io.Writer, body: BodyStream) !void {
+    var remaining: u64 = body.len;
+    while (remaining > 0) {
+        const want: usize = @intCast(@min(remaining, std.math.maxInt(usize)));
+        const n = body.reader.stream(writer, .limited(want)) catch |err| switch (err) {
+            error.EndOfStream => return error.BodyTooShort,
+            error.ReadFailed => return error.BodyReadFailed,
+            error.WriteFailed => return error.WriteFailed,
+        };
+        remaining -= n;
     }
 }
 
