@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 - Passing a writer with no buffer, such as `res.stream(&.{})`, to `streamRemaining` on the reader from `req.reader` or the client's `response.reader` no longer panics.
 - The client no longer sends a request on a pooled connection the server has already closed. It checks each idle connection before reusing it, and opens a new one instead. Before, a request that may not be sent twice, such as a `POST`, failed. Not on Windows yet.
+- The client no longer reuses a pooled connection on which the server sent more than its last response. Before, the next request took the extra bytes for the start of its own response.
 
 ## [0.6.0] - 2026-11-14
 

@@ -1282,6 +1282,7 @@ const ClosingServer = struct {
     io: std.Io,
     kind: Kind,
     closing: usize,
+    response: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
     listener: std.Io.net.Server,
     future: std.Io.Future(void),
     connections: std.atomic.Value(usize) = .init(0),
@@ -1315,6 +1316,10 @@ const ClosingServer = struct {
     }
 
     fn fetch(self: *ClosingServer, client: *dusty.Client, method: dusty.Method) !dusty.ClientResponse {
+        return self.fetchWith(client, method, false);
+    }
+
+    fn fetchWith(self: *ClosingServer, client: *dusty.Client, method: dusty.Method, stream: bool) !dusty.ClientResponse {
         const scheme = if (self.kind == .tls) "https" else "http";
         const port = if (self.kind == .unix) 80 else self.listener.socket.address.getPort();
         const url = try std.fmt.bufPrint(&self.url_buf, "{s}://localhost:{d}/", .{ scheme, port });
@@ -1322,14 +1327,14 @@ const ClosingServer = struct {
             .method = method,
             .body = if (method == .post) "x" else null,
             .unix_socket_path = self.unix_path,
+            .stream = stream,
         });
     }
 
     fn run(self: *ClosingServer) void {
         self.serve() catch |err| switch (err) {
-            // `stop`, which a read reports as `ReadFailed`, or the client
-            // closing the connection it kept.
-            error.Canceled, error.ReadFailed, error.EndOfStream => {},
+            // `stop`, which a read reports as `ReadFailed`.
+            error.Canceled, error.ReadFailed => {},
             else => std.debug.panic("ClosingServer: {t}", .{err}),
         };
     }
@@ -1343,7 +1348,7 @@ const ClosingServer = struct {
             null;
         defer if (build_options.use_tls) if (cert) |*c| c.deinit(gpa);
 
-        while (true) {
+        accept: while (true) {
             const stream = try self.listener.accept(self.io);
             defer stream.close(self.io);
             const index = self.connections.fetchAdd(1, .monotonic);
@@ -1359,7 +1364,11 @@ const ClosingServer = struct {
             conn.useReadBuffer(&rbuf);
 
             while (true) {
-                try self.answer(&conn);
+                self.answer(&conn) catch |err| switch (err) {
+                    // The client closed the connection.
+                    error.EndOfStream => continue :accept,
+                    else => return err,
+                };
                 if (index < self.closing) break;
             }
             if (build_options.use_tls) if (conn.tls_conn) |*c| try c.close();
@@ -1377,7 +1386,7 @@ const ClosingServer = struct {
             _ = try in.takeByte();
             _ = self.posts.fetchAdd(1, .monotonic);
         }
-        try conn.writer.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try conn.writer.writeAll(self.response);
         try conn.writer.flush();
     }
 };
@@ -1469,6 +1478,65 @@ test "Client: an open idle connection is reused" {
 
 test "Client: an open idle HTTPS connection is reused" {
     try expectOpenIdleReused(.tls);
+}
+
+/// The server keeps the connection open, but sends a byte too many, which the
+/// client reads along with the answer.
+fn expectOverlongAnswerDropped(kind: ClosingServer.Kind) !void {
+    const io = std.testing.io;
+    var server: ClosingServer = undefined;
+    try server.start(io, kind, 0);
+    defer server.stop();
+    server.response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokX";
+    var client = idleTestClient(io);
+    defer client.deinit();
+
+    for (1..3) |count| {
+        var resp = try server.fetch(&client, .post);
+        defer resp.deinit();
+        try std.testing.expectEqual(.ok, resp.status());
+        try std.testing.expectEqualStrings("ok", (try resp.body()).?);
+        try std.testing.expectEqual(count, server.posts.load(.monotonic));
+        try std.testing.expectEqual(count, server.connections.load(.monotonic));
+    }
+}
+
+test "Client: an idle connection with a byte past the last response is not reused" {
+    try expectOverlongAnswerDropped(.tcp);
+}
+
+test "Client: an idle HTTPS connection with a byte past the last response is not reused" {
+    try expectOverlongAnswerDropped(.tls);
+}
+
+test "Client: a whole response leaves nothing behind, and its idle connection is reused" {
+    const io = std.testing.io;
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nA: b\r\n\r\n";
+    const cases = [_]struct { method: dusty.Method = .get, response: []const u8 }{
+        .{ .response = "HTTP/1.1 103 Early Hints\r\nA: b\r\n\r\n" ++ ok },
+        .{ .response = chunked },
+        .{ .response = "HTTP/1.1 204 No Content\r\n\r\n" },
+        .{ .method = .head, .response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |read_body| {
+        var server: ClosingServer = undefined;
+        try server.start(io, .tcp, 0);
+        defer server.stop();
+        server.response = case.response;
+        var client = idleTestClient(io);
+        defer client.deinit();
+
+        for (0..2) |_| {
+            var resp = try server.fetchWith(&client, case.method, true);
+            if (read_body) _ = try resp.body();
+            resp.deinit();
+            // An unread body is drained in the background.
+            try client.pool.drains.await(io);
+        }
+        try std.testing.expectEqual(1, server.connections.load(.monotonic));
+        try std.testing.expectEqual(1, client.pool.idle_len);
+    };
 }
 
 test "Client: a 2xx CONNECT response has no body and its connection is not pooled" {
