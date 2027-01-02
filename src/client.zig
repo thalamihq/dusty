@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Uri = std.Uri;
 const tls = @import("tls.zig");
 const build_options = @import("build_options");
@@ -278,10 +279,11 @@ fn uriPath(uri: Uri) []const u8 {
 ///
 /// `acquire`/`release` are safe to call from multiple tasks running in
 /// parallel: `idle`/`idle_len` are guarded by `mutex`, and the critical
-/// sections only touch the list, so they never suspend. Closing an evicted
-/// connection does suspend, so that always happens after the lock has been
-/// dropped. `init`/`deinit` are not part of that contract — they must not run
-/// concurrently with `acquire`/`release`.
+/// sections only touch the list and poll its sockets without waiting, so
+/// they never suspend. Closing an evicted connection does suspend, so that
+/// always happens after the lock has been dropped. `init`/`deinit` are not
+/// part of that contract — they must not run concurrently with
+/// `acquire`/`release`.
 ///
 /// A connection released with its response body unread is handed to a task
 /// in `drains`, which discards the rest of the body and then releases it.
@@ -329,8 +331,9 @@ pub const ConnectionPool = struct {
         const io = self.io;
         const now = std.Io.Timestamp.now(io, .awake);
 
-        // Connections found expired along the way. They are already out of the
-        // pool and owned by us, so they get closed after the lock is dropped.
+        // Connections found expired or stale along the way. They are already out
+        // of the pool and owned by us, so they get closed after the lock is
+        // dropped.
         var expired: std.DoublyLinkedList = .{};
 
         const found = found: {
@@ -353,6 +356,10 @@ pub const ConnectionPool = struct {
                             expired.append(n);
                             continue;
                         }
+                    }
+                    if (conn.isStale()) {
+                        expired.append(n);
+                        continue;
                     }
 
                     break :found conn;
@@ -730,6 +737,31 @@ pub const Connection = struct {
         }
         if (self.unix_path_len != 0) return false;
         return self.protocol == protocol and self.port == match_port and std.ascii.eqlIgnoreCase(self.host(), match_host);
+    }
+
+    /// Whether this idle connection has something to read, in its reader or
+    /// on its socket, and so must not be used again. No response is due on it,
+    /// so that is a close, an error, or bytes the next request would take for
+    /// its response. Over TLS the socket can also hold a harmless record, such
+    /// as a late session ticket: that cannot be told from a close_notify, and
+    /// costs no more than a new connection. Records already read but not yet
+    /// decrypted do not count, as a ticket that came with the last response is
+    /// left there on a healthy connection.
+    ///
+    /// Does not wait. A close still on its way here goes unseen, and the next
+    /// request fails on it. So does any close on Windows, which has no `poll`
+    /// here, and when the poll itself fails: a close nobody saw is no reason
+    /// to drop a connection.
+    fn isStale(self: *const Connection) bool {
+        if (self.reader.bufferedLen() != 0) return true;
+        if (builtin.os.tag == .windows) return false;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, 0) catch return false;
+        return ready > 0;
     }
 
     /// Release this connection back to its pool, handling keep-alive logic.

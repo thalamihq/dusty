@@ -1218,9 +1218,9 @@ test "Client: HEAD response with Content-Encoding has no body to decode" {
     try expectHeadThenGet("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 25\r\n\r\n");
 }
 
-/// Answers the first connection keep-alive and closes it without reading
-/// another request, then answers "fresh" on the next connection.
-fn closeIdlePeer(l: *std.Io.net.Server, io: std.Io) void {
+/// Answers the first connection keep-alive and closes it unanswered when
+/// another request arrives, then does the same with "fresh" on the next.
+fn closeReusedPeer(l: *std.Io.net.Server, io: std.Io) void {
     const responses = [_][]const u8{
         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst",
         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh",
@@ -1235,10 +1235,11 @@ fn closeIdlePeer(l: *std.Io.net.Server, io: std.Io) void {
         rd.interface.fillMore() catch return;
         w.interface.writeAll(response) catch return;
         w.interface.flush() catch return;
+        rd.interface.fillMore() catch {};
     }
 }
 
-test "Client: a stale pooled connection is retried for GET, not for POST" {
+test "Client: a pooled connection lost under a request is retried for GET, not for POST" {
     const io = std.testing.io;
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -1251,9 +1252,9 @@ test "Client: a stale pooled connection is retried for GET, not for POST" {
     defer client.deinit();
 
     for ([_]dusty.Method{ .get, .post }) |method| {
-        var peer_future = try io.concurrent(closeIdlePeer, .{ &listener, io });
+        var peer_future = try io.concurrent(closeReusedPeer, .{ &listener, io });
+        // Closes "fresh"'s connection, so the next pass gets a new one.
         defer peer_future.cancel(io);
-        // On the second pass this is retried too: the peer closed "fresh".
         {
             var resp = try client.fetch(url, .{});
             defer resp.deinit();
@@ -1271,6 +1272,271 @@ test "Client: a stale pooled connection is retried for GET, not for POST" {
             if (err == error.Canceled or err == error.Timeout) return err;
         }
     }
+}
+
+/// A server that closes its first `closing` connections after one answer
+/// each, with nothing announced, and keeps every later one open.
+const ClosingServer = struct {
+    const Kind = enum { tcp, tls, unix };
+
+    io: std.Io,
+    kind: Kind,
+    closing: usize,
+    response: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    listener: std.Io.net.Server,
+    future: std.Io.Future(void),
+    connections: std.atomic.Value(usize) = .init(0),
+    posts: std.atomic.Value(usize) = .init(0),
+    url_buf: [64]u8 = undefined,
+    path_buf: [64]u8 = undefined,
+    unix_path: ?[]const u8 = null,
+
+    /// In place: the serving task holds a pointer to `self`.
+    fn start(self: *ClosingServer, io: std.Io, kind: Kind, closing: usize) !void {
+        if (kind == .tls and !build_options.use_tls) return error.SkipZigTest;
+        // The check has no `poll` to go by on Windows.
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        self.* = .{ .io = io, .kind = kind, .closing = closing, .listener = undefined, .future = undefined };
+        if (kind == .unix) {
+            const path = try std.fmt.bufPrint(&self.path_buf, "/tmp/dusty-client-test-idle-{d}.sock", .{std.c.getpid()});
+            std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            self.listener = try (try std.Io.net.UnixAddress.init(path)).listen(io, .{});
+            self.unix_path = path;
+        } else {
+            self.listener = try listenLocal(io);
+        }
+        errdefer self.listener.deinit(io);
+        self.future = try io.concurrent(run, .{self});
+    }
+
+    fn stop(self: *ClosingServer) void {
+        self.future.cancel(self.io);
+        self.listener.deinit(self.io);
+        if (self.unix_path) |path| std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+    }
+
+    fn fetch(self: *ClosingServer, client: *dusty.Client, method: dusty.Method) !dusty.ClientResponse {
+        return self.fetchWith(client, method, false);
+    }
+
+    fn fetchWith(self: *ClosingServer, client: *dusty.Client, method: dusty.Method, stream: bool) !dusty.ClientResponse {
+        const scheme = if (self.kind == .tls) "https" else "http";
+        const port = if (self.kind == .unix) 80 else self.listener.socket.address.getPort();
+        const url = try std.fmt.bufPrint(&self.url_buf, "{s}://localhost:{d}/", .{ scheme, port });
+        return client.fetch(url, .{
+            .method = method,
+            .body = if (method == .post) "x" else null,
+            .unix_socket_path = self.unix_path,
+            .stream = stream,
+        });
+    }
+
+    fn run(self: *ClosingServer) void {
+        self.serve() catch |err| switch (err) {
+            // `stop`, which a read reports as `ReadFailed`.
+            error.Canceled, error.ReadFailed => {},
+            else => std.debug.panic("ClosingServer: {t}", .{err}),
+        };
+    }
+
+    fn serve(self: *ClosingServer) !void {
+        const gpa = std.testing.allocator;
+        const Cert = @import("tls.zig").CertKeyPair;
+        var cert: ?Cert = if (self.kind == .tls)
+            try (dusty.TlsCertificate{ .file = .{ .cert_path = test_cert_path, .key_path = test_key_path } }).load(gpa, self.io)
+        else
+            null;
+        defer if (build_options.use_tls) if (cert) |*c| c.deinit(gpa);
+
+        accept: while (true) {
+            const stream = try self.listener.accept(self.io);
+            defer stream.close(self.io);
+            const index = self.connections.fetchAdd(1, .monotonic);
+
+            var conn: @import("server.zig").Connection = undefined;
+            if (self.kind == .tls) {
+                try conn.initTls(gpa, self.io, stream, &cert.?, null, &.{}, .tls_1_2);
+            } else {
+                try conn.initPlain(gpa, self.io, stream);
+            }
+            defer conn.deinit();
+            var rbuf: [4096]u8 = undefined;
+            conn.useReadBuffer(&rbuf);
+
+            while (true) {
+                self.answer(&conn) catch |err| switch (err) {
+                    // The client closed the connection.
+                    error.EndOfStream => continue :accept,
+                    else => return err,
+                };
+                if (index < self.closing) break;
+            }
+            if (build_options.use_tls) if (conn.tls_conn) |*c| try c.close();
+        }
+    }
+
+    fn answer(self: *ClosingServer, conn: *@import("server.zig").Connection) !void {
+        const in = conn.reader;
+        const is_post = std.mem.startsWith(u8, try in.peek(4), "POST");
+        while (true) {
+            const line = try in.takeDelimiterInclusive('\n');
+            if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
+        }
+        if (is_post) {
+            _ = try in.takeByte();
+            _ = self.posts.fetchAdd(1, .monotonic);
+        }
+        try conn.writer.writeAll(self.response);
+        try conn.writer.flush();
+    }
+};
+
+fn idleTestClient(io: std.Io) dusty.Client {
+    return dusty.Client.init(std.testing.allocator, io, .{
+        .tls = .{ .ca = .{ .file = .{ .path = test_cert_path } } },
+    });
+}
+
+/// Blocks until something has arrived on every idle connection of `client`:
+/// here, the server's close.
+fn waitIdleReadable(client: *dusty.Client) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Connection = @import("client.zig").Connection;
+    var node = client.pool.idle.first;
+    while (node) |n| : (node = n.next) {
+        const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", n));
+        var fds = [_]std.posix.pollfd{.{ .fd = conn.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = try std.posix.poll(&fds, -1);
+    }
+}
+
+/// Parks `closing` connections in the pool, waits until the server has closed
+/// them, and expects a POST to go out once, on a new connection.
+fn expectClosedIdleDropped(kind: ClosingServer.Kind, closing: usize) !void {
+    const io = std.testing.io;
+    var server: ClosingServer = undefined;
+    try server.start(io, kind, closing);
+    defer server.stop();
+    var client = idleTestClient(io);
+    defer client.deinit();
+
+    {
+        // Held together, so each is on a connection of its own.
+        var held: [2]dusty.ClientResponse = undefined;
+        var count: usize = 0;
+        defer for (held[0..count]) |*resp| resp.deinit();
+        while (count < closing) : (count += 1) held[count] = try server.fetch(&client, .get);
+    }
+    try std.testing.expectEqual(closing, client.pool.idle_len);
+    try waitIdleReadable(&client);
+
+    var resp = try server.fetch(&client, .post);
+    defer resp.deinit();
+    try std.testing.expectEqual(.ok, resp.status());
+    try std.testing.expectEqual(1, server.posts.load(.monotonic));
+    try std.testing.expectEqual(closing + 1, server.connections.load(.monotonic));
+    try std.testing.expectEqual(0, client.pool.idle_len);
+}
+
+fn expectOpenIdleReused(kind: ClosingServer.Kind) !void {
+    const io = std.testing.io;
+    var server: ClosingServer = undefined;
+    try server.start(io, kind, 0);
+    defer server.stop();
+    var client = idleTestClient(io);
+    defer client.deinit();
+
+    for (0..3) |_| {
+        var resp = try server.fetch(&client, .post);
+        defer resp.deinit();
+        try std.testing.expectEqual(.ok, resp.status());
+    }
+    try std.testing.expectEqual(3, server.posts.load(.monotonic));
+    try std.testing.expectEqual(1, server.connections.load(.monotonic));
+}
+
+test "Client: a POST after the server closed the idle connection goes out once, on a new one" {
+    try expectClosedIdleDropped(.tcp, 1);
+}
+
+test "Client: a POST after the server closed the idle HTTPS connection goes out once, on a new one" {
+    try expectClosedIdleDropped(.tls, 1);
+}
+
+test "Client: a POST after the server closed the idle unix connection goes out once, on a new one" {
+    try expectClosedIdleDropped(.unix, 1);
+}
+
+test "Client: every idle connection the server closed is dropped at once" {
+    try expectClosedIdleDropped(.tcp, 2);
+}
+
+test "Client: an open idle connection is reused" {
+    try expectOpenIdleReused(.tcp);
+    try expectOpenIdleReused(.unix);
+}
+
+test "Client: an open idle HTTPS connection is reused" {
+    try expectOpenIdleReused(.tls);
+}
+
+/// The server keeps the connection open, but sends a byte too many, which the
+/// client reads along with the answer.
+fn expectOverlongAnswerDropped(kind: ClosingServer.Kind) !void {
+    const io = std.testing.io;
+    var server: ClosingServer = undefined;
+    try server.start(io, kind, 0);
+    defer server.stop();
+    server.response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokX";
+    var client = idleTestClient(io);
+    defer client.deinit();
+
+    for (1..3) |count| {
+        var resp = try server.fetch(&client, .post);
+        defer resp.deinit();
+        try std.testing.expectEqual(.ok, resp.status());
+        try std.testing.expectEqualStrings("ok", (try resp.body()).?);
+        try std.testing.expectEqual(count, server.posts.load(.monotonic));
+        try std.testing.expectEqual(count, server.connections.load(.monotonic));
+    }
+}
+
+test "Client: an idle connection with a byte past the last response is not reused" {
+    try expectOverlongAnswerDropped(.tcp);
+}
+
+test "Client: an idle HTTPS connection with a byte past the last response is not reused" {
+    try expectOverlongAnswerDropped(.tls);
+}
+
+test "Client: a whole response leaves nothing behind, and its idle connection is reused" {
+    const io = std.testing.io;
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nA: b\r\n\r\n";
+    const cases = [_]struct { method: dusty.Method = .get, response: []const u8 }{
+        .{ .response = "HTTP/1.1 103 Early Hints\r\nA: b\r\n\r\n" ++ ok },
+        .{ .response = chunked },
+        .{ .response = "HTTP/1.1 204 No Content\r\n\r\n" },
+        .{ .method = .head, .response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |read_body| {
+        var server: ClosingServer = undefined;
+        try server.start(io, .tcp, 0);
+        defer server.stop();
+        server.response = case.response;
+        var client = idleTestClient(io);
+        defer client.deinit();
+
+        for (0..2) |_| {
+            var resp = try server.fetchWith(&client, case.method, true);
+            if (read_body) _ = try resp.body();
+            resp.deinit();
+            // An unread body is drained in the background.
+            try client.pool.drains.await(io);
+        }
+        try std.testing.expectEqual(1, server.connections.load(.monotonic));
+        try std.testing.expectEqual(1, client.pool.idle_len);
+    };
 }
 
 test "Client: a 2xx CONNECT response has no body and its connection is not pooled" {
@@ -2256,9 +2522,9 @@ test "Client: a body stream is never sent again, not even on a lost pooled conne
         .{ .method = .get, .keyed = false },
         .{ .method = .post, .keyed = true },
     }) |case| {
-        // The peer closes "first"'s connection, and would answer "fresh" if
-        // the client dialed again.
-        var peer_future = try io.concurrent(closeIdlePeer, .{ &listener, io });
+        // The peer closes "first"'s connection under the request, and would
+        // answer "fresh" if the client dialed again.
+        var peer_future = try io.concurrent(closeReusedPeer, .{ &listener, io });
         defer peer_future.cancel(io);
         {
             var resp = try client.fetch(url, .{});
